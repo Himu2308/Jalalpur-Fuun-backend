@@ -50,6 +50,13 @@ router.post('/google', async (req, res) => {
   res.json({ token, user: { id: user.id, email: user.email, name: user.name, phone: user.phone } });
 });
 
+// Current customer — lets the app confirm a saved session is still valid when a page opens.
+router.get('/me', requireUser, async (req, res) => {
+  const result = await query('SELECT id, email, name, phone FROM users WHERE id = $1', [req.userId]);
+  if (!result.rows[0]) return res.status(401).json({ error: 'Account no longer exists' });
+  res.json({ user: result.rows[0] });
+});
+
 router.post('/logout', requireUser, async (req, res) => {
   await destroySession('user', req.userId, req.sid);
   res.json({ ok: true });
@@ -105,6 +112,11 @@ router.post('/admin-login', async (req, res) => {
   }
   const token = await createSession('admin', 'shared', {}, ADMIN_TTL_SECONDS);
   res.json({ token });
+});
+
+// Lets the admin panel confirm its saved session is still valid before showing the dashboard.
+router.get('/admin-me', requireAdmin, (req, res) => {
+  res.json({ ok: true });
 });
 
 router.post('/admin-logout', requireAdmin, async (req, res) => {
