@@ -1,7 +1,7 @@
 const express = require('express');
 const { query } = require('../db');
 const { requireAdmin } = require('../middleware/auth');
-const { destroyAllSessions } = require('../lib/sessions');
+const { destroyAllSessions, countActiveSessions } = require('../lib/sessions');
 
 const router = express.Router();
 
@@ -26,7 +26,11 @@ router.post('/', requireAdmin, async (req, res) => {
 
 router.get('/', requireAdmin, async (req, res) => {
   const result = await query('SELECT id, uid, name, role, can_sell, created_at FROM staff ORDER BY created_at DESC');
-  res.json({ staff: result.rows });
+  // active_sessions = devices the worker is logged in on right now (0 = logged out everywhere)
+  const staff = await Promise.all(
+    result.rows.map(async (s) => ({ ...s, active_sessions: await countActiveSessions('worker', s.id) }))
+  );
+  res.json({ staff });
 });
 
 // Turn counter selling on/off for a worker. Takes effect on their next sale, no re-login needed.
@@ -43,7 +47,7 @@ router.patch('/:id', requireAdmin, async (req, res) => {
 // Force-logout every active session for this worker (compromised UID, worker left, etc.)
 router.post('/:id/revoke', requireAdmin, async (req, res) => {
   await destroyAllSessions('worker', req.params.id);
-  res.json({ ok: true });
+  res.json({ ok: true, active_sessions: 0 });
 });
 
 // Recent scan activity — permanent audit trail, independent of the ticket's current status

@@ -45,7 +45,19 @@ async function destroyAllSessions(kind, id) {
   await redis.del(indexKey(kind, id));
 }
 
+// How many devices this account is logged in on right now. Sessions that expired on their own
+// (30-day TTL) are dropped from the index on the way.
+async function countActiveSessions(kind, id) {
+  const sids = await redis.sMembers(indexKey(kind, id));
+  if (sids.length === 0) return 0;
+  const alive = await redis.mGet(sids.map((sid) => `session:${sid}`));
+  const stale = sids.filter((_, i) => alive[i] === null);
+  if (stale.length > 0) await redis.sRem(indexKey(kind, id), stale);
+  return sids.length - stale.length;
+}
+
 module.exports = {
+  countActiveSessions,
   createSession,
   verifyToken,
   getSession,
