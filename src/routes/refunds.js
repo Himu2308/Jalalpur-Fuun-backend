@@ -96,7 +96,8 @@ async function loadBookingDetail(bookingId) {
             COALESCE(b.customer_name, u.name) AS cust_name,
             COALESCE(b.customer_phone, u.phone) AS cust_phone,
             COALESCE(b.customer_email, u.email) AS cust_email,
-            s.uid AS sold_by_uid
+            s.uid AS sold_by_uid,
+            (SELECT o.code FROM offers o WHERE o.id = b.offer_id) AS offer_code
      FROM bookings b
      LEFT JOIN users u ON u.id = b.user_id
      LEFT JOIN staff s ON s.id = b.sold_by_staff_id
@@ -169,6 +170,9 @@ async function loadBookingDetail(bookingId) {
       upiAmount: Number(b.upi_amount),
       upiRef: b.upi_ref,
       razorpayPaymentId: b.razorpay_payment_id,
+      offerCode: b.offer_code,
+      discount: Number(b.discount_amount),
+      subtotal: b.subtotal_amount == null ? null : Number(b.subtotal_amount),
       soldBy: b.source === 'counter' ? b.sold_by_uid || 'Admin' : null,
       customer: { name: b.cust_name, phone: b.cust_phone, email: b.cust_email },
     },

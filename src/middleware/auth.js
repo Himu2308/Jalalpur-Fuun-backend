@@ -79,4 +79,23 @@ async function requireWorkerOrAdmin(req, res, next) {
   }
 }
 
-module.exports = { requireUser, requireWorker, requireAdmin, requireWorkerOrAdmin };
+// Any logged-in session (customer, worker or admin). Sets req.sessionKind plus the matching id fields.
+async function requireAnySession(req, res, next) {
+  const token = getToken(req);
+  if (!token) return res.status(401).json({ error: 'Not logged in' });
+  try {
+    const payload = verifyToken(token);
+    const session = await getSession(payload.sid);
+    if (!session) return res.status(401).json({ error: 'Session expired or revoked' });
+    req.sessionKind = payload.kind;
+    req.isAdmin = payload.kind === 'admin';
+    req.userId = payload.kind === 'user' ? payload.id : null;
+    req.workerId = payload.kind === 'worker' ? payload.id : null;
+    req.sid = payload.sid;
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired session' });
+  }
+}
+
+module.exports = { requireUser, requireWorker, requireAdmin, requireWorkerOrAdmin, requireAnySession };

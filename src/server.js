@@ -17,6 +17,7 @@ const userLogsRoutes = require('./routes/userLogs');
 const counterRoutes = require('./routes/counter');
 const attendanceRoutes = require('./routes/attendance');
 const refundsRoutes = require('./routes/refunds');
+const offersRoutes = require('./routes/offers');
 
 const app = express();
 
@@ -50,6 +51,7 @@ app.use('/user-logs', userLogsRoutes);
 app.use('/counter', counterRoutes);
 app.use('/attendance', attendanceRoutes);
 app.use('/refunds', refundsRoutes);
+app.use('/offers', offersRoutes);
 
 app.use((err, req, res, next) => {
   console.error(err);

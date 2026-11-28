@@ -3,29 +3,65 @@ const { query, pool } = require('../db');
 const { requireUser } = require('../middleware/auth');
 const { createOrder, verifyPayment, keyId } = require('../lib/razorpay');
 const { variantLabel, resolveCart, issueTickets } = require('../lib/bookingHelpers');
+const { applyOffer } = require('../lib/offers');
 
 const router = express.Router();
 
 // Create a booking (multi-game, multi-variant cart) for today's visit date, and a Razorpay order to pay for it
+// Body: { items: [{ gameKey, variantId?, quantity }], offerCode? }
 router.post('/', requireUser, async (req, res) => {
-  const { items } = req.body; // [{ gameKey, variantId?, quantity }]
+  const { items, offerCode } = req.body;
   const cart = await resolveCart(items);
   if (cart.error) return res.status(400).json({ error: cart.error });
-  const { total, resolvedItems } = cart;
+  const { resolvedItems } = cart;
 
-  const bookingResult = await query(
-    `INSERT INTO bookings (user_id, visit_date, total_amount, status)
-     VALUES ($1, CURRENT_DATE, $2, 'pending') RETURNING id`,
-    [req.userId, total]
-  );
-  const bookingId = bookingResult.rows[0].id;
+  let subtotalPaise = Math.round(cart.total * 100);
+  let discountPaise = 0;
+  let offerId = null;
+  let bookingId;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (offerCode) {
+      // Locks the offer row so two checkouts can't both take its last use.
+      const u = await client.query('SELECT phone FROM users WHERE id = $1', [req.userId]);
+      const priced = await applyOffer(
+        client,
+        offerCode,
+        resolvedItems,
+        { userId: req.userId, phone: u.rows[0]?.phone || null },
+        { lock: true, minTotalPaise: 100 }
+      );
+      if (priced.error) {
+        await client.query('ROLLBACK');
+        return res.status(priced.status).json({ error: priced.error });
+      }
+      subtotalPaise = priced.subtotalPaise;
+      discountPaise = priced.discountPaise;
+      offerId = priced.offer.id;
+    }
 
-  for (const item of resolvedItems) {
-    await query(
-      'INSERT INTO booking_items (booking_id, game_id, game_variant_id, quantity, unit_price) VALUES ($1, $2, $3, $4, $5)',
-      [bookingId, item.gameId, item.variantId, item.quantity, item.unitPrice]
+    const bookingResult = await client.query(
+      `INSERT INTO bookings (user_id, visit_date, total_amount, status, offer_id, subtotal_amount, discount_amount)
+       VALUES ($1, CURRENT_DATE, $2, 'pending', $3, $4, $5) RETURNING id`,
+      [req.userId, (subtotalPaise - discountPaise) / 100, offerId, subtotalPaise / 100, discountPaise / 100]
     );
+    bookingId = bookingResult.rows[0].id;
+
+    for (const item of resolvedItems) {
+      await client.query(
+        'INSERT INTO booking_items (booking_id, game_id, game_variant_id, quantity, unit_price) VALUES ($1, $2, $3, $4, $5)',
+        [bookingId, item.gameId, item.variantId, item.quantity, item.unitPrice]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
+  const total = (subtotalPaise - discountPaise) / 100;
 
   let order;
   try {
@@ -99,7 +135,8 @@ router.post('/:id/verify-payment', requireUser, async (req, res) => {
 // List the logged-in user's bookings with their tickets, for a "my bookings" page
 router.get('/mine', requireUser, async (req, res) => {
   const bookingsResult = await query(
-    `SELECT b.id, b.visit_date, b.total_amount, b.status, b.created_at,
+    `SELECT b.id, b.visit_date, b.total_amount, b.status, b.created_at, b.discount_amount,
+            (SELECT o.code FROM offers o WHERE o.id = b.offer_id) AS offer_code,
             (SELECT COALESCE(SUM(r.cash_amount + r.upi_amount + CASE WHEN r.razorpay_status = 'failed' THEN 0 ELSE r.razorpay_amount END), 0)
                FROM refunds r WHERE r.booking_id = b.id) AS refunded_amount
      FROM bookings b WHERE b.user_id = $1 ORDER BY b.created_at DESC`,

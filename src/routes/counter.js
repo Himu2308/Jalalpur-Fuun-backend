@@ -2,6 +2,7 @@ const express = require('express');
 const { query, pool } = require('../db');
 const { requireWorkerOrAdmin } = require('../middleware/auth');
 const { variantLabel, resolveCart, issueTickets, normalizePhone } = require('../lib/bookingHelpers');
+const { applyOffer } = require('../lib/offers');
 
 const router = express.Router();
 
@@ -23,8 +24,9 @@ const toPaise = (amount) => Math.round(Number(amount) * 100);
 
 // Walk-in sale at the counter: any logged-in worker, or admin, sells tickets on behalf of a customer
 // who pays cash, UPI (to the park's own UPI QR, recorded manually), or a split of both.
+// Body: { items, customer: { phone?, email?, name? }, payment: { method, cashAmount?, upiRef? }, expectedTotal, offerCode? }
 router.post('/sales', requireWorkerOrAdmin, requireSeller, async (req, res) => {
-  const { items, customer = {}, payment = {}, expectedTotal } = req.body;
+  const { items, customer = {}, payment = {}, expectedTotal, offerCode } = req.body;
 
   const phone = customer.phone ? normalizePhone(customer.phone) : null;
   const email = customer.email ? String(customer.email).trim().toLowerCase() : null;
@@ -35,29 +37,9 @@ router.post('/sales', requireWorkerOrAdmin, requireSeller, async (req, res) => {
 
   const cart = await resolveCart(items);
   if (cart.error) return res.status(400).json({ error: cart.error });
-  const totalPaise = toPaise(cart.total);
-
-  // Guards against a price being edited between the counter loading the catalog and taking the money.
-  if (expectedTotal != null && toPaise(expectedTotal) !== totalPaise) {
-    return res.status(409).json({
-      error: `Prices have changed — the total is now ₹${cart.total}. Refresh and check the amount with the customer.`,
-    });
-  }
 
   const method = payment.method;
   if (!PAYMENT_METHODS.has(method)) return res.status(400).json({ error: 'Choose cash, UPI, or split payment' });
-
-  let cashPaise;
-  if (method === 'cash') cashPaise = totalPaise;
-  else if (method === 'upi') cashPaise = 0;
-  else {
-    cashPaise = toPaise(payment.cashAmount);
-    if (!Number.isFinite(cashPaise) || cashPaise <= 0 || cashPaise >= totalPaise) {
-      return res.status(400).json({ error: 'For split payment, the cash part must be more than ₹0 and less than the total' });
-    }
-  }
-  const upiPaise = totalPaise - cashPaise;
-  const upiRef = upiPaise > 0 && payment.upiRef ? String(payment.upiRef).trim().slice(0, 64) : null;
 
   // If this customer already has an app account, put the tickets straight into it (email match wins over phone).
   const userResult = await query(
@@ -73,13 +55,51 @@ router.post('/sales', requireWorkerOrAdmin, requireSeller, async (req, res) => {
   let bookingId;
   let visitDate;
   let issuedItems;
+  let subtotalPaise = toPaise(cart.total);
+  let discountPaise = 0;
+  let offer = null;
+  let cashPaise;
+  let upiPaise;
+  let upiRef;
   try {
     await client.query('BEGIN');
+    const fail = async (status, error) => {
+      await client.query('ROLLBACK');
+      return res.status(status).json({ error });
+    };
+
+    if (offerCode) {
+      // Locks the offer row so its usage limit can't be overshot by simultaneous sales.
+      const priced = await applyOffer(client, offerCode, cart.resolvedItems, { userId, phone }, { lock: true });
+      if (priced.error) return await fail(priced.status, priced.error);
+      subtotalPaise = priced.subtotalPaise;
+      discountPaise = priced.discountPaise;
+      offer = priced.offer;
+    }
+    const totalPaise = subtotalPaise - discountPaise;
+
+    // Guards against a price or offer changing between the counter screen and taking the money.
+    if (expectedTotal != null && toPaise(expectedTotal) !== totalPaise) {
+      return await fail(409, `Prices have changed — the total is now ₹${totalPaise / 100}. Refresh and check the amount with the customer.`);
+    }
+
+    if (method === 'cash') cashPaise = totalPaise;
+    else if (method === 'upi') cashPaise = 0;
+    else {
+      cashPaise = toPaise(payment.cashAmount);
+      if (!Number.isFinite(cashPaise) || cashPaise <= 0 || cashPaise >= totalPaise) {
+        return await fail(400, 'For split payment, the cash part must be more than ₹0 and less than the total');
+      }
+    }
+    upiPaise = totalPaise - cashPaise;
+    upiRef = upiPaise > 0 && payment.upiRef ? String(payment.upiRef).trim().slice(0, 64) : null;
+
     const bookingResult = await client.query(
       `INSERT INTO bookings
          (user_id, visit_date, total_amount, status, source, sold_by_staff_id,
-          customer_name, customer_phone, customer_email, payment_method, cash_amount, upi_amount, upi_ref)
-       VALUES ($1, CURRENT_DATE, $2, 'paid', 'counter', $3, $4, $5, $6, $7, $8, $9, $10)
+          customer_name, customer_phone, customer_email, payment_method, cash_amount, upi_amount, upi_ref,
+          offer_id, subtotal_amount, discount_amount)
+       VALUES ($1, CURRENT_DATE, $2, 'paid', 'counter', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING id, visit_date`,
       [
         userId,
@@ -92,6 +112,9 @@ router.post('/sales', requireWorkerOrAdmin, requireSeller, async (req, res) => {
         cashPaise / 100,
         upiPaise / 100,
         upiRef,
+        offer ? offer.id : null,
+        subtotalPaise / 100,
+        discountPaise / 100,
       ]
     );
     bookingId = bookingResult.rows[0].id;
@@ -106,7 +129,7 @@ router.post('/sales', requireWorkerOrAdmin, requireSeller, async (req, res) => {
     issuedItems = await issueTickets(client, bookingId, visitDate);
     await client.query('COMMIT');
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
     client.release();
@@ -116,7 +139,10 @@ router.post('/sales', requireWorkerOrAdmin, requireSeller, async (req, res) => {
     sale: {
       id: bookingId,
       visitDate,
-      total: totalPaise / 100,
+      total: (subtotalPaise - discountPaise) / 100,
+      subtotal: subtotalPaise / 100,
+      discount: discountPaise / 100,
+      offerCode: offer ? offer.code : null,
       paymentMethod: method,
       cashAmount: cashPaise / 100,
       upiAmount: upiPaise / 100,
@@ -145,6 +171,7 @@ router.get('/sales', requireWorkerOrAdmin, async (req, res) => {
 
   const result = await query(
     `SELECT b.id, b.created_at, b.total_amount, b.payment_method, b.cash_amount, b.upi_amount, b.upi_ref,
+            b.discount_amount, (SELECT o.code FROM offers o WHERE o.id = b.offer_id) AS offer_code,
             b.customer_name, b.customer_phone, b.customer_email, b.user_id IS NOT NULL AS linked,
             s.uid AS sold_by_uid, s.name AS sold_by_name,
             (SELECT STRING_AGG(g.name || COALESCE(' (' || INITCAP(gv.mode) || ' · ' || gv.laps || ' min)', '') || ' × ' || bi.quantity, ', ' ORDER BY bi.id)
@@ -202,7 +229,8 @@ router.get('/sales/:id', requireWorkerOrAdmin, async (req, res) => {
 
   const bookingResult = await query(
     `SELECT id, visit_date, total_amount, payment_method, cash_amount, upi_amount, upi_ref,
-            customer_name, customer_phone, customer_email, sold_by_staff_id, user_id
+            customer_name, customer_phone, customer_email, sold_by_staff_id, user_id, discount_amount,
+            (SELECT o.code FROM offers o WHERE o.id = bookings.offer_id) AS offer_code
      FROM bookings WHERE id = $1 AND source = 'counter'`,
     [req.params.id]
   );
@@ -243,6 +271,8 @@ router.get('/sales/:id', requireWorkerOrAdmin, async (req, res) => {
       id: booking.id,
       visitDate: booking.visit_date,
       total: Number(booking.total_amount),
+      discount: Number(booking.discount_amount),
+      offerCode: booking.offer_code,
       paymentMethod: booking.payment_method,
       cashAmount: Number(booking.cash_amount),
       upiAmount: Number(booking.upi_amount),
