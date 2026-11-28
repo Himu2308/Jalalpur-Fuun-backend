@@ -20,7 +20,22 @@ const refundsRoutes = require('./routes/refunds');
 
 const app = express();
 
-app.use(cors({ origin: process.env.FRONTEND_ORIGIN, credentials: true }));
+// Allowed browser origins: FRONTEND_ORIGIN (comma-separated for several), plus any localhost port so
+// local development works whether Next runs on :3000, :3001, …
+const allowedOrigins = String(process.env.FRONTEND_ORIGIN || '')
+  .split(',')
+  .map((o) => o.trim().replace(/\/$/, ''))
+  .filter(Boolean);
+const LOCALHOST_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // No Origin header = not a browser page (curl, Android app's native requests): allowed.
+      callback(null, !origin || allowedOrigins.includes(origin) || LOCALHOST_RE.test(origin));
+    },
+    credentials: true,
+  })
+);
 app.use(express.json());
 app.use(cookieParser());
 

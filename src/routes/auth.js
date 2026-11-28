@@ -1,15 +1,16 @@
 const express = require('express');
 const { OAuth2Client } = require('google-auth-library');
-const { query } = require('../db');
+const { query, pool } = require('../db');
 const {
   createSession,
   destroySession,
+  destroyAllSessions,
   USER_TTL_SECONDS,
   WORKER_TTL_SECONDS,
   ADMIN_TTL_SECONDS,
 } = require('../lib/sessions');
 const { requireUser, requireWorker, requireAdmin } = require('../middleware/auth');
-const { linkCounterBookings } = require('../lib/bookingHelpers');
+const { linkCounterBookings, normalizePhone, isValidIndianMobile } = require('../lib/bookingHelpers');
 
 const router = express.Router();
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -47,7 +48,37 @@ router.post('/google', async (req, res) => {
   await linkCounterBookings(user.id, { email: user.email, phone: user.phone });
 
   const token = await createSession('user', user.id, {}, USER_TTL_SECONDS);
-  res.json({ token, user: { id: user.id, email: user.email, name: user.name, phone: user.phone } });
+  res.json({ token, user: userJson(user) });
+});
+
+function userJson(user) {
+  return { id: user.id, email: user.email, name: user.name, phone: user.phone };
+}
+
+// Customer login with just a 10-digit mobile number — NO OTP yet (planned).
+// The number opens the account it belongs to (including a Google account that added this number);
+// a new number creates a phone-only account.
+router.post('/phone-login', async (req, res) => {
+  const phone = normalizePhone(req.body.phone);
+  if (!isValidIndianMobile(phone)) {
+    return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number' });
+  }
+
+  // If two old accounts share a number, prefer the Google-linked one, then the oldest.
+  const existing = await query(
+    'SELECT * FROM users WHERE phone = $1 ORDER BY (google_sub IS NOT NULL) DESC, id LIMIT 1',
+    [phone]
+  );
+  let user = existing.rows[0];
+  const created = !user;
+  if (!user) {
+    const inserted = await query('INSERT INTO users (phone) VALUES ($1) RETURNING *', [phone]);
+    user = inserted.rows[0];
+  }
+
+  await linkCounterBookings(user.id, { phone });
+  const token = await createSession('user', user.id, {}, USER_TTL_SECONDS);
+  res.status(created ? 201 : 200).json({ token, user: userJson(user), created });
 });
 
 // Current customer — lets the app confirm a saved session is still valid when a page opens.
@@ -62,17 +93,48 @@ router.post('/logout', requireUser, async (req, res) => {
   res.json({ ok: true });
 });
 
-// Collect/update phone number for the logged-in user (one-time step after Google login)
+// Add/update the phone number of the logged-in customer (the step after a first Google login).
+// If a phone-only account (made with phone login) already has this number, it is merged into this one:
+// its bookings move here and the phone-only account is removed. A number already on a different
+// Google account is refused.
 router.post('/phone', requireUser, async (req, res) => {
-  const { phone } = req.body;
-  if (!phone) return res.status(400).json({ error: 'phone is required' });
+  const phone = normalizePhone(req.body.phone);
+  if (!isValidIndianMobile(phone)) {
+    return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number' });
+  }
 
-  const result = await query(
-    'UPDATE users SET phone = $1 WHERE id = $2 RETURNING id, email, name, phone',
-    [phone, req.userId]
-  );
+  const others = await query('SELECT id, google_sub FROM users WHERE phone = $1 AND id <> $2', [phone, req.userId]);
+  if (others.rows.some((u) => u.google_sub)) {
+    return res.status(409).json({ error: 'This number is already linked to another Google account. Use a different number, or sign in with that Google account.' });
+  }
+  const mergeIds = others.rows.map((u) => u.id);
+
+  const client = await pool.connect();
+  let user;
+  try {
+    await client.query('BEGIN');
+    if (mergeIds.length > 0) {
+      await client.query('UPDATE bookings SET user_id = $1 WHERE user_id = ANY($2::bigint[])', [req.userId, mergeIds]);
+      await client.query('DELETE FROM users WHERE id = ANY($1::bigint[])', [mergeIds]);
+    }
+    const result = await client.query(
+      'UPDATE users SET phone = $1 WHERE id = $2 RETURNING id, email, name, phone',
+      [phone, req.userId]
+    );
+    user = result.rows[0];
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  // The merged-away phone accounts no longer exist: end their logins on other devices.
+  for (const id of mergeIds) await destroyAllSessions('user', id);
+
   await linkCounterBookings(req.userId, { phone });
-  res.json({ user: result.rows[0] });
+  res.json({ user, mergedAccounts: mergeIds.length });
 });
 
 function workerJson(worker) {

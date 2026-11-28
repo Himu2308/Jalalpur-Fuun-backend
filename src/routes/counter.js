@@ -1,7 +1,7 @@
 const express = require('express');
 const { query, pool } = require('../db');
 const { requireWorkerOrAdmin } = require('../middleware/auth');
-const { variantLabel, resolveCart, issueTickets } = require('../lib/bookingHelpers');
+const { variantLabel, resolveCart, issueTickets, normalizePhone } = require('../lib/bookingHelpers');
 
 const router = express.Router();
 
@@ -18,14 +18,6 @@ async function requireSeller(req, res, next) {
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PAYMENT_METHODS = new Set(['cash', 'upi', 'split']);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-// Stores phone numbers the same way the customer app does: 10 digits, no +91.
-function normalizePhone(raw) {
-  let digits = String(raw || '').replace(/\D/g, '');
-  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
-  if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
-  return digits;
-}
 
 const toPaise = (amount) => Math.round(Number(amount) * 100);
 

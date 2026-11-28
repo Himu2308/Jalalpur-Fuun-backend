@@ -8,6 +8,15 @@ function variantLabel(mode, minutes) {
   return `${modeLabel} · ${minutes} min`;
 }
 
+// Phone numbers are stored as 10 digits with no +91 / leading 0 / spaces.
+function normalizePhone(raw) {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  return digits;
+}
+const isValidIndianMobile = (digits) => /^[6-9]\d{9}$/.test(digits);
+
 // Saturday/Sunday in India time. Tiers with a weekend_price charge it on these days.
 function isWeekendToday(now = new Date()) {
   const day = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' }).format(now);
@@ -112,4 +121,13 @@ async function linkCounterBookings(userId, { email, phone }) {
   );
 }
 
-module.exports = { variantLabel, resolveCart, issueTickets, linkCounterBookings, isWeekendToday, variantPriceToday };
+module.exports = {
+  variantLabel,
+  resolveCart,
+  issueTickets,
+  linkCounterBookings,
+  isWeekendToday,
+  variantPriceToday,
+  normalizePhone,
+  isValidIndianMobile,
+};
