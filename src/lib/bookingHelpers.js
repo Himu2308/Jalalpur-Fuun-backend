@@ -36,7 +36,8 @@ async function resolveCart(items) {
     return { error: 'items must be a non-empty array' };
   }
 
-  const gamesResult = await query('SELECT id, key, price_per_person FROM games WHERE is_active = true');
+  // Coming-soon activities are shown on the home page but can't be booked.
+  const gamesResult = await query("SELECT id, key, price_per_person FROM games WHERE is_active = true AND status = 'live'");
   const gamesByKey = Object.fromEntries(gamesResult.rows.map((g) => [g.key, g]));
 
   const variantsResult = await query('SELECT id, game_id, price_per_person, weekend_price FROM game_variants WHERE is_active = true');

@@ -15,7 +15,8 @@ function slugify(name) {
 
 router.get('/', async (req, res) => {
   const gamesResult = await query(
-    'SELECT id, key, name, price_per_person, image_url FROM games WHERE is_active = true ORDER BY sort_order, name'
+    `SELECT id, key, name, price_per_person, image_url, status, description, badge, min_age
+     FROM games WHERE is_active = true ORDER BY sort_order, name`
   );
   const variantsResult = await query(
     `SELECT id, game_id, mode, laps, price_per_person, weekend_price, package_name FROM game_variants
@@ -41,13 +42,36 @@ router.get('/', async (req, res) => {
   res.json({ games });
 });
 
+const GAME_FIELDS = 'id, key, name, price_per_person, image_url, status, description, badge, min_age';
+const GAME_STATUSES = new Set(['live', 'coming_soon']);
+const clean = (v, max) => (v == null ? null : String(v).trim().slice(0, max) || null);
+
+// Validates the admin activity form. A coming-soon activity may have no price yet (0).
+function parseGame(body) {
+  const name = clean(body.name, 80);
+  const status = body.status == null ? 'live' : String(body.status);
+  const price = body.pricePerPerson === '' || body.pricePerPerson == null ? 0 : Number(body.pricePerPerson);
+  if (!name) return { error: 'name is required' };
+  if (!GAME_STATUSES.has(status)) return { error: 'status must be live or coming_soon' };
+  if (!Number.isFinite(price) || price < 0 || (status === 'live' && price <= 0)) {
+    return { error: 'A live activity needs a positive price per person' };
+  }
+  return {
+    name,
+    status,
+    price,
+    imageUrl: clean(body.imageUrl, 500),
+    description: clean(body.description, 300),
+    badge: clean(body.badge, 30),
+    minAge: clean(body.minAge, 10),
+  };
+}
+
 // Admin adds a new activity to the catalog (flat-priced; variants can be added afterward)
 router.post('/', requireAdmin, async (req, res) => {
-  const { name, pricePerPerson, imageUrl } = req.body;
-  const price = Number(pricePerPerson);
-  if (!name || !Number.isFinite(price) || price <= 0) {
-    return res.status(400).json({ error: 'name and a positive pricePerPerson are required' });
-  }
+  const g = parseGame(req.body);
+  if (g.error) return res.status(400).json({ error: g.error });
+  const { name } = g;
 
   const baseKey = slugify(name);
   if (!baseKey) return res.status(400).json({ error: 'name must contain at least one letter or number' });
@@ -63,8 +87,9 @@ router.post('/', requireAdmin, async (req, res) => {
   const nextSort = await query('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM games');
 
   const result = await query(
-    'INSERT INTO games (key, name, price_per_person, image_url, sort_order) VALUES ($1, $2, $3, $4, $5) RETURNING id, key, name, price_per_person, image_url',
-    [key, name, price, imageUrl || null, nextSort.rows[0].next]
+    `INSERT INTO games (key, name, price_per_person, image_url, sort_order, status, description, badge, min_age)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ${GAME_FIELDS}`,
+    [key, name, g.price, g.imageUrl, nextSort.rows[0].next, g.status, g.description, g.badge, g.minAge]
   );
   res.status(201).json({ game: { ...result.rows[0], variants: [] } });
 });
@@ -92,18 +117,15 @@ router.delete('/:id', requireAdmin, async (req, res) => {
 // Admin edits the customer-facing activity details. The stable key is deliberately
 // not changed because staff roles and historical integrations use it.
 router.patch('/:id', requireAdmin, async (req, res) => {
-  const { name, pricePerPerson, imageUrl } = req.body;
-  const price = Number(pricePerPerson);
-  if (!name || !name.trim() || !Number.isFinite(price) || price <= 0) {
-    return res.status(400).json({ error: 'name and a positive pricePerPerson are required' });
-  }
+  const g = parseGame(req.body);
+  if (g.error) return res.status(400).json({ error: g.error });
 
   const result = await query(
     `UPDATE games
-     SET name = $1, price_per_person = $2, image_url = $3
-     WHERE id = $4
-     RETURNING id, key, name, price_per_person, image_url`,
-    [name.trim(), price, imageUrl?.trim() || null, req.params.id]
+     SET name = $1, price_per_person = $2, image_url = $3, status = $4, description = $5, badge = $6, min_age = $7
+     WHERE id = $8
+     RETURNING ${GAME_FIELDS}`,
+    [g.name, g.price, g.imageUrl, g.status, g.description, g.badge, g.minAge, req.params.id]
   );
   if (!result.rows[0]) return res.status(404).json({ error: 'Activity not found' });
   res.json({ game: result.rows[0] });
