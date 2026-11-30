@@ -18,6 +18,7 @@ const counterRoutes = require('./routes/counter');
 const attendanceRoutes = require('./routes/attendance');
 const refundsRoutes = require('./routes/refunds');
 const offersRoutes = require('./routes/offers');
+const financeRoutes = require('./routes/finance');
 
 const app = express();
 
@@ -37,6 +38,8 @@ app.use(
     credentials: true,
   })
 );
+// Bill photo uploads (base64) need a bigger body limit; parsed here first so the default 100 KB limit doesn't apply.
+app.use('/finance/expenses', express.json({ limit: '8mb' }));
 app.use(express.json());
 app.use(cookieParser());
 
@@ -52,8 +55,11 @@ app.use('/counter', counterRoutes);
 app.use('/attendance', attendanceRoutes);
 app.use('/refunds', refundsRoutes);
 app.use('/offers', offersRoutes);
+app.use('/finance', financeRoutes);
 
 app.use((err, req, res, next) => {
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'The upload is too large' });
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON body' });
   console.error(err);
   res.status(500).json({ error: 'Internal server error' });
 });

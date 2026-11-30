@@ -10,6 +10,8 @@
     "migrate": "node scripts/migrate.js"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1180.0",
+    "@aws-sdk/s3-request-presigner": "^3.1180.0",
     "cookie-parser": "^1.4.6",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
@@ -19,7 +21,7 @@
     "jsonwebtoken": "^9.0.2",
     "nanoid": "^3.3.7",
     "pg": "^8.11.5",
-    "redis": "^4.7.0",
-    "razorpay": "^2.9.4"
+    "razorpay": "^2.9.4",
+    "redis": "^4.7.0"
   }
 }

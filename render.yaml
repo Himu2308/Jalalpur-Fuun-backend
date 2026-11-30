@@ -38,6 +38,18 @@ services:
         sync: false
       - key: FRONTEND_ORIGIN
         sync: false                     # e.g. https://jalalpur-fuun-frontend.onrender.com (no trailing slash)
+      # Bill photos (Cloudflare R2). Off until BILL_PHOTOS_ENABLED=true AND all four R2 values are set.
+      # sync: false = set in the Render dashboard; Blueprint syncs never overwrite them.
+      - key: BILL_PHOTOS_ENABLED
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
 
   # ---------- Frontend (Next.js) ----------
   - type: web
